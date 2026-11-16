@@ -1,51 +1,43 @@
-// Pomocnicze funkcje dat — wszystko w czasie lokalnym, tydzień od poniedziałku.
+// Daty jako lokalne klucze RRRR-MM-DD, tydzień od poniedziałku.
+export const WEEKDAYS = ["Poniedziałek", "Wtorek", "Środa", "Czwartek", "Piątek", "Sobota", "Niedziela"];
+export const WEEKDAYS_SHORT = ["Pn", "Wt", "Śr", "Cz", "Pt", "So", "Nd"];
 
 const pad = (n) => String(n).padStart(2, "0");
 
-/** Date -> "RRRR-MM-DD" */
 export const toKey = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-
-/** "RRRR-MM-DD" -> Date (północ lokalnie) */
-export const fromKey = (k) => {
-  const [y, m, d] = k.split("-").map(Number);
+export function fromKey(key) {
+  const [y, m, d] = key.split("-").map(Number);
   return new Date(y, m - 1, d);
-};
-
-export const today = () => {
-  const n = new Date();
-  return new Date(n.getFullYear(), n.getMonth(), n.getDate());
-};
-
-export const addDays = (d, n) => {
-  const x = new Date(d);
-  x.setDate(x.getDate() + n);
-  return x;
-};
-
-/** 1 = poniedziałek … 7 = niedziela */
-export const isoDow = (d) => ((d.getDay() + 6) % 7) + 1;
-
-export const startOfWeek = (d) => addDays(new Date(d.getFullYear(), d.getMonth(), d.getDate()), -(isoDow(d) - 1));
-
-export function isoWeek(d) {
-  const t = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
-  const day = t.getUTCDay() || 7;
-  t.setUTCDate(t.getUTCDate() + 4 - day);
-  const y0 = new Date(Date.UTC(t.getUTCFullYear(), 0, 1));
-  return Math.ceil(((t - y0) / 86400000 + 1) / 7);
+}
+export const todayKey = () => toKey(new Date());
+export function addDays(key, n) {
+  const d = fromKey(key);
+  d.setDate(d.getDate() + n);
+  return toKey(d);
+}
+/** 0 = poniedziałek … 6 = niedziela */
+export const weekdayIndex = (key) => (fromKey(key).getDay() + 6) % 7;
+export const weekStart = (key) => addDays(key, -weekdayIndex(key));
+export function weekDays(key) {
+  const s = weekStart(key);
+  return Array.from({ length: 7 }, (_, i) => addDays(s, i));
+}
+export const dayNumber = (key) => fromKey(key).getDate();
+export function daysBetween(a, b) {
+  return Math.round((fromKey(b) - fromKey(a)) / 86400000);
 }
 
-import { N, lang } from "./i18n.js";
+const longFmt = new Intl.DateTimeFormat("pl-PL", { weekday: "long", day: "numeric", month: "long" });
+const shortFmt = new Intl.DateTimeFormat("pl-PL", { day: "numeric", month: "short" });
+const dateFmt = new Intl.DateTimeFormat("pl-PL", { day: "numeric", month: "long", year: "numeric" });
 
-export const monthGen = (d) => N().monGen[d.getMonth()];
-export const monthNom = (d) => N().monNom[d.getMonth()];
+export const formatLong = (key) => longFmt.format(fromKey(key));
+export const formatShort = (key) => shortFmt.format(fromKey(key));
+export const formatDate = (key) => dateFmt.format(fromKey(key));
 
-/** PL: "2–8 listopada 2026" / EN: "2–8 November 2026" */
-export function rangeLabel(start) {
-  const end = addDays(start, 6);
-  const sameMonth = start.getMonth() === end.getMonth();
-  const sameYear = start.getFullYear() === end.getFullYear();
-  if (sameMonth) return `${start.getDate()}–${end.getDate()} ${monthGen(end)} ${end.getFullYear()}`;
-  const left = `${start.getDate()} ${monthGen(start)}${sameYear ? "" : " " + start.getFullYear()}`;
-  return `${left} – ${end.getDate()} ${monthGen(end)} ${end.getFullYear()}`;
+export function relativeLabel(key, today) {
+  if (key === today) return "Dziś";
+  if (key === addDays(today, -1)) return "Wczoraj";
+  if (key === addDays(today, 1)) return "Jutro";
+  return WEEKDAYS[weekdayIndex(key)];
 }

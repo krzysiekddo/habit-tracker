@@ -1,1004 +1,699 @@
-import { firebaseConfig } from "./firebase-config.js";
+import { onAuthStateChanged, signInWithPopup, signOut } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import {
-  toKey, fromKey, today, addDays, startOfWeek, isoWeek, isoDow,
-  monthGen, monthNom, rangeLabel,
+  collection, deleteDoc, doc, getDocs, onSnapshot, setDoc, writeBatch,
+} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+import { auth, db, googleProvider } from "./firebase.js";
+import {
+  addDays, dayNumber, daysBetween, formatDate, formatLong, formatShort, relativeLabel, todayKey,
+  weekDays, weekStart, WEEKDAYS_SHORT,
 } from "./dates.js";
-import { t, N, lang, setLang, applyStatic } from "./i18n.js";
-import { SKINS, DEFAULT_SKIN } from "./themes.js";
+import { ACCENTS, THEMES, applySettings, isDark, loadSettings, updateSettings } from "./settings.js";
+import {
+  PERIODS, QUOTES, SOS_TIPS, STREAK_QUOTES, TYPES, daysWord, milestonesFor, plural, typeOf,
+} from "./content.js";
 
-const useFirebase = Boolean(firebaseConfig.apiKey);
-const store = await import(useFirebase ? "./store-firebase.js" : "./store-local.js");
+applySettings();
 
-// ---------- animacje ----------
-// Elementy są przerysowywane przy każdej zmianie, więc animacjom podajemy ujemne opóźnienie
-// równe czasowi, który już minął — dzięki temu nie zaczynają się od nowa przy kolejnym renderze.
-const motion = { introStart: 0, knownIds: null, fresh: new Map(), toggled: null };
-const now = () => performance.now();
-function shiftFor(t0, max) {
-  const el = now() - t0;
-  return el < max ? `${-Math.round(el)}ms` : null;
-}
-function tickIntro() {
-  if (!motion.introStart) return;
-  const s = shiftFor(motion.introStart, 2600);
-  if (s) document.documentElement.style.setProperty("--intro-shift", s);
-  else { document.documentElement.classList.remove("intro"); motion.introStart = 0; }
-}
+const BRAND = "Smoke Free";
+const root = document.getElementById("root");
 
-// przeciąganie nawyków w spisie — patrz sekcja „zmiana kolejności”
-const drag = { row: null, pointerId: null, type: "", startX: 0, startY: 0, startScroll: 0, lastY: 0,
-  timer: 0, active: false, pending: false, rows: [], slots: [], from: 0, to: 0, raf: 0 };
-
-// animacja wejścia — patrz playIntro()
-let introTimer = 0;
-let started = false;
-
-// przewijanie programowe kart dnia (telefon) — patrz scrollToActive()
-let scrollTarget = null;
-let scrollTimer = 0;
+const ERROR_MESSAGES = {
+  "auth/popup-blocked": "Przeglądarka zablokowała okno logowania. Zezwól na wyskakujące okna i spróbuj ponownie.",
+  "auth/unauthorized-domain": "Ta domena nie jest dodana w Firebase: Authentication > Settings > Authorized domains.",
+  "auth/network-request-failed": "Brak połączenia. Sprawdź internet i spróbuj ponownie.",
+};
+const IGNORED_ERRORS = ["auth/popup-closed-by-user", "auth/cancelled-popup-request"];
 
 // ---------- stan ----------
-const state = {
-  habits: [],
-  done: new Set(),
-  weekStart: startOfWeek(today()),
-  activeIdx: isoDow(today()) - 1,
-  editingId: null,
+const S = {
+  user: undefined,        // undefined = sesja jeszcze nie odtworzona
+  profile: null,
+  profileLoaded: false,
+  daysLoaded: false,
+  days: new Map(),        // data -> "clean" | "slip"
+  error: null,
+  tab: "today",
+  today: todayKey(),
+  selected: todayKey(),
+  quoteShift: 0,
+  sheet: null,            // "settings" | "sos" | "slip" | null
+  confirmReset: false,
+  editing: false,         // edycja danych z ustawień
+  ob: null,               // szkic ankiety
+  signInBusy: false,
+  signInError: null,
+  toast: null,
 };
-let unsubHabits = null;
-let unsubTodos = null;
-let todos = [];
-const leavingTodos = new Map();   // id -> czas odhaczenia (animacja przed zniknięciem)
-let unsubDone = null;
+let unsubs = [];
+let lastKey = "";
 
-// ---------- elementy ----------
-const $ = (id) => document.getElementById(id);
-const el = {
-  auth: $("auth"), app: $("app"), signIn: $("sign-in"), signOut: $("sign-out"), authError: $("auth-error"),
-  issueNo: $("issue-no"), issueDate: $("issue-date"), progress: $("week-progress"),
-  weekLabel: $("week-label"), weekRange: $("week-range"),
-  prev: $("prev-week"), next: $("next-week"), todayBtn: $("today-btn"),
-  add: $("add-btn"), add2: $("add-btn-2"), fab: $("fab"),
-  todoForm: $("todo-form"), todoInput: $("todo-input"), todoList: $("todo-list"),
-  habitsToggle: $("habits-toggle"), habitsBody: $("habits-body"), habitsCount: $("habits-count"),
-  statsToggle: $("stats-toggle"), statsBody: $("stats-body"),
-  strip: $("strip"), week: $("week"), index: $("index-list"), events: $("events-list"), eventsSection: $("events-section"), addEvent: $("add-event-btn"), modeNote: $("mode-note"),
-  dialog: $("habit-dialog"), form: $("habit-form"), name: $("habit-name"),
-  picker: $("days-picker"), kicker: $("dialog-kicker"), title: $("dialog-title"),
-  close: $("dialog-close"), cancel: $("cancel-btn"), del: $("delete-btn"), formError: $("form-error"),
-  oneoff: $("oneoff-input"), dateField: $("date-field"), date: $("event-date"), daysField: $("days-field"),
+// ---------- pomocnicze ----------
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+const num = (s) => {
+  const t = String(s ?? "").trim().replace(",", ".");
+  if (!t) return null;
+  const n = Number(t);
+  return Number.isFinite(n) && n >= 0 ? n : NaN;
 };
+const money = (n) =>
+  new Intl.NumberFormat("pl-PL", { style: "currency", currency: "PLN", maximumFractionDigits: n >= 100 ? 0 : 2, minimumFractionDigits: n >= 100 ? 0 : 2 }).format(n || 0);
+const fmtNum = (n) => new Intl.NumberFormat("pl-PL", { maximumFractionDigits: n >= 10 ? 0 : 1 }).format(n);
 
-const mobileMq = window.matchMedia("(max-width: 760px)");
-const isMobile = () => mobileMq.matches;
-
-const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-
-const weekDates = () => Array.from({ length: 7 }, (_, i) => addDays(state.weekStart, i));
-
-const isEvent = (h) => Boolean(h.date);
-
-const habitsFor = (date) => {
-  const key = toKey(date);
-  const dow = isoDow(date);
-  const habits = state.habits.filter((h) => !isEvent(h) && (h.days || []).includes(dow) && (!h.start || key >= h.start));
-  const events = state.habits.filter((h) => isEvent(h) && h.date === key);
-  return [...habits, ...events];
+const PATHS = {
+  today: "M12 3v2m0 14v2M3 12h2m14 0h2M5.6 5.6l1.4 1.4m10 10 1.4 1.4m0-12.8L17 7M7 17l-1.4 1.4M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z",
+  history: "M4 19h16M7 16v-5m5 5V7m5 9v-8",
+  close: "M6 6l12 12M18 6 6 18",
+  check: "M5 12.5 10 17l9-10",
+  chevron: "M9 6l6 6-6 6",
+  back: "M15 6l-6 6 6 6",
+  flame: "M12 3c1 3 5 5 5 10a5 5 0 0 1-10 0c0-2 1-3 2-4 0 2 1 3 2 3 0-3-1-6 1-9Z",
+  gear: "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6Zm7.4 3a7.4 7.4 0 0 0-.1-1.2l2-1.6-2-3.4-2.4 1a7.5 7.5 0 0 0-2-1.2L14.5 3h-5l-.4 2.6a7.5 7.5 0 0 0-2 1.2l-2.4-1-2 3.4 2 1.6a7.4 7.4 0 0 0 0 2.4l-2 1.6 2 3.4 2.4-1a7.5 7.5 0 0 0 2 1.2l.4 2.6h5l.4-2.6a7.5 7.5 0 0 0 2-1.2l2.4 1 2-3.4-2-1.6c.1-.4.1-.8.1-1.2Z",
+  wind: "M3 8h11a3 3 0 1 0-3-3M3 12h15a3 3 0 1 1-3 3M3 16h8",
+  refresh: "M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7",
 };
+const icon = (name, size = 22) =>
+  `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${PATHS[name]}"/></svg>`;
 
-// ---------- autoryzacja ----------
-store.init((user) => {
-  if (user) {
-    el.auth.hidden = true;
-    el.app.hidden = false;
-    el.fab.hidden = false;
-    el.signOut.hidden = !useFirebase;
-    el.modeNote.textContent = useFirebase
-      ? t("signedIn", { who: user.email || user.displayName || "—" })
-      : t("localMode");
-    state.user = user;
-    start();
-  } else {
-    stop();
-    el.app.hidden = true;
-    el.fab.hidden = true;
-    el.auth.hidden = false;
-    el.signOut.hidden = true;
-    el.modeNote.textContent = "";
+// ---------- logika palenia ----------
+const P = () => S.profile;
+const perDay = (p = P()) => (p ? (typeOf(p.type).perWeek ? p.amount / 7 : p.amount) : 0);
+const costPerDay = (p = P()) => (p ? p.money / (PERIODS.find((x) => x.id === p.period)?.days ?? 1) : 0);
+const statusOf = (k) => S.days.get(k);
+
+/** Seria: kolejne dni bez palenia aż do dziś (dzisiejszy nieodhaczony dzień jeszcze jej nie przerywa). */
+function streak() {
+  if (!P()) return 0;
+  let k = S.today;
+  if (statusOf(k) !== "clean") k = addDays(k, -1);
+  let n = 0;
+  while (k >= P().quitDate && statusOf(k) === "clean") { n++; k = addDays(k, -1); }
+  return n;
+}
+function bestStreak() {
+  if (!P()) return 0;
+  let best = 0, run = 0;
+  for (let k = P().quitDate; k <= S.today; k = addDays(k, 1)) {
+    if (statusOf(k) === "clean") { run++; best = Math.max(best, run); }
+    else if (k !== S.today) run = 0;
   }
-});
-
-el.signIn.addEventListener("click", async () => {
-  el.authError.textContent = "";
-  try { await store.signIn(); }
-  catch (e) { el.authError.textContent = t("signInError") + (e?.code || ""); }
-});
-el.signOut.addEventListener("click", () => store.signOut());
-
-// Odtwarza animację wejścia (przy otwarciu aplikacji i po zmianie motywu).
-function playIntro() {
-  if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-  const root = document.documentElement;
-  root.classList.remove("intro");
-  void root.offsetWidth;              // wymusza ponowne uruchomienie animacji CSS
-  motion.introStart = now();
-  root.style.setProperty("--intro-shift", "0ms");
-  root.classList.add("intro");
-  clearTimeout(introTimer);
-  introTimer = setTimeout(tickIntro, 2700);
+  return best;
+}
+function cleanDays() {
+  let n = 0;
+  for (const [k, v] of S.days) if (v === "clean" && P() && k >= P().quitDate && k <= S.today) n++;
+  return n;
+}
+function slipDays() {
+  let n = 0;
+  for (const [k, v] of S.days) if (v === "slip" && P() && k >= P().quitDate && k <= S.today) n++;
+  return n;
+}
+function unitText(n, p = P()) {
+  const t = typeOf(p?.type);
+  return `${fmtNum(n)} ${t.id === "epapieros" ? "ml" : plural(n, t.forms)}`;
 }
 
-function start() {
-  if (!started) { started = true; playIntro(); }
-  stop();
-  unsubHabits = store.watchHabits((list) => {
-    const ids = new Set(list.map((h) => h.id));
-    if (motion.knownIds) for (const id of ids) if (!motion.knownIds.has(id)) motion.fresh.set(id, now());
-    motion.knownIds = ids;
-    state.habits = list;
+function quoteFor(dayIndex) {
+  const s = streak();
+  if (S.quoteShift === 0 && STREAK_QUOTES[s] && S.selected === S.today) return STREAK_QUOTES[s];
+  const q = QUOTES[((dayIndex + S.quoteShift) % QUOTES.length + QUOTES.length) % QUOTES.length];
+  const c = cleanDays();
+  return q
+    .replace("{money}", money(c * costPerDay()))
+    .replace("{count}", unitText(c * perDay()))
+    .replace("{days}", String(s))
+    .replace("{daysWord}", daysWord(s));
+}
+
+// ---------- zapis ----------
+const profileRef = () => doc(db, "users", S.user.uid, "smoke", "profile");
+const daysCol = () => collection(db, "users", S.user.uid, "smokeDays");
+
+function setDay(k, status) {
+  if (status) S.days.set(k, status); else S.days.delete(k);
+  render(true);
+  const ref = doc(daysCol(), k);
+  (status ? setDoc(ref, { status }) : deleteDoc(ref)).catch((e) => { console.error(e); notify("Serwer nie przyjął zmian."); });
+}
+
+async function deleteAll() {
+  const snap = await getDocs(daysCol());
+  const batch = writeBatch(db);
+  snap.forEach((d) => batch.delete(d.ref));
+  batch.delete(profileRef());
+  return batch.commit();
+}
+
+let toastTimer = 0;
+function notify(text) {
+  S.toast = text;
+  render(true);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { S.toast = null; render(true); }, 2600);
+}
+
+// ---------- logowanie i dane ----------
+onAuthStateChanged(auth, (u) => {
+  unsubs.forEach((f) => f());
+  unsubs = [];
+  S.user = u;
+  S.profile = null; S.profileLoaded = false; S.daysLoaded = false; S.days = new Map(); S.error = null;
+  if (u) subscribe();
+  render();
+});
+
+function describe(e) {
+  const code = e?.code ?? "";
+  if (code === "permission-denied") return "Serwer odrzucił dostęp. Sprawdź reguły Firestore (plik firestore.rules).";
+  if (code === "unavailable") return "Brak połączenia z bazą. Sprawdź internet.";
+  return `Błąd bazy danych${code ? ` (${code})` : ""}.`;
+}
+
+function subscribe() {
+  const fail = (e) => { console.error(e); S.error = describe(e); render(); };
+  unsubs.push(onSnapshot(profileRef(), (snap) => {
+    S.profile = snap.exists() ? snap.data() : null;
+    S.profileLoaded = true;
     render();
-  });
-  subscribeWeek();
-  unsubTodos?.();
-  let knownTodos = null;
-  unsubTodos = store.watchTodos((list) => {
-    if (knownTodos) for (const x of list) if (!knownTodos.has(x.id)) motion.fresh.set(x.id, now());
-    knownTodos = new Set(list.map((x) => x.id));
-    todos = list;
-    renderTodos();
-  });
-  renderHeader();
-  requestAnimationFrame(() => scrollToActive(false));
+  }, fail));
+  unsubs.push(onSnapshot(daysCol(), (snap) => {
+    S.days = new Map(snap.docs.map((d) => [d.id, d.data().status]));
+    S.daysLoaded = true;
+    render();
+  }, fail));
 }
 
-function stop() {
-  unsubTodos?.(); unsubTodos = null;
-  unsubHabits?.(); unsubHabits = null;
-  unsubDone?.(); unsubDone = null;
-}
-
-function subscribeWeek() {
-  unsubDone?.();
-  const from = toKey(state.weekStart);
-  const to = toKey(addDays(state.weekStart, 6));
-  unsubDone = store.watchDone(from, to, (set) => { state.done = set; render(); });
-}
-
-// ---------- render ----------
-function renderHeader() {
-  const thu = addDays(state.weekStart, 3);
-  el.issueNo.textContent = t("issueNo", { n: isoWeek(thu) });
-  el.issueDate.textContent = `${monthNom(thu)} ${thu.getFullYear()}`;
-  el.weekRange.textContent = rangeLabel(state.weekStart);
-
-  const diff = Math.round((state.weekStart - startOfWeek(today())) / (7 * 86400000));
-  el.weekLabel.textContent =
-    diff === 0 ? t("thisWeek") :
-    diff === -1 ? t("lastWeek") :
-    diff === 1 ? t("nextWeek") :
-    t("weekN", { n: isoWeek(thu) });
-  el.todayBtn.disabled = diff === 0 && state.activeIdx === isoDow(today()) - 1;
-
-  // postęp tygodnia pod winietą
-  let done = 0, total = 0;
-  for (const d of weekDates()) { const st = dayStats(d); done += st.done; total += st.total; }
-  el.progress.innerHTML = total
-    ? t("progress", { label: esc(el.weekLabel.textContent), done, total })
-    : t("progressNone", { label: esc(el.weekLabel.textContent) });
-}
-
-function render() {
-  tickIntro();
-  if (!el.statsBody.hidden) renderStats();
-  renderHeader();
-  renderWeek();
-  renderStrip();
-  renderIndex();
-}
-
-function dayStats(date) {
-  const key = toKey(date);
-  const hs = habitsFor(date);
-  const done = hs.filter((h) => state.done.has(`${h.id}|${key}`)).length;
-  return { hs, done, total: hs.length, key };
-}
-
-function renderWeek() {
-  const tKey = toKey(today());
-  const scroll = el.week.scrollLeft;
-  const focusedKey = document.activeElement?.dataset?.k;
-
-  el.week.innerHTML = weekDates().map((d, i) => {
-    const { hs, done, total, key } = dayStats(d);
-    const cls = ["day"];
-    if (key === tKey) cls.push("is-today");
-    if (total && done === total) cls.push("is-complete");
-
-    const items = hs.map((h) => {
-      const k = `${h.id}|${key}`;
-      const on = state.done.has(k);
-      const fresh = motion.fresh.has(h.id) ? shiftFor(motion.fresh.get(h.id), 1200) : null;
-      const just = on && motion.toggled?.k === k ? shiftFor(motion.toggled.t, 900) : null;
-      const liAttr = fresh ? ` class="is-new" style="--anim-shift:${fresh}"` : "";
-      const btnCls = just ? "habit just-checked" : "habit";
-      const btnStyle = just ? ` style="--anim-shift:${just}"` : "";
-      return `<li${liAttr}><button class="${btnCls}"${btnStyle} type="button" aria-pressed="${on}" data-k="${esc(k)}">
-        <span class="box" aria-hidden="true"></span><span class="habit-name"><span class="habit-text">${esc(h.name)}</span>${isEvent(h) ? `<span class="habit-tag">${t("eventTag")}</span>` : ""}</span></button></li>`;
-    }).join("");
-
-    return `<section class="${cls.join(" ")}" style="--i:${3 + i}" data-idx="${i}" aria-label="${N().long[i]} ${d.getDate()} ${monthGen(d)}">
-      <header class="day-head">
-        <span class="day-dow">${N().long[i]}</span>
-        <span class="day-num">${d.getDate()}</span>
-        <span class="day-month">${monthGen(d)}</span>
-        ${total ? `<span class="day-count">${done}/${total}</span>` : ""}
-      </header>
-      ${total ? `<ul class="habits">${items}</ul>` : `<p class="day-empty">${state.habits.length ? t("dayOff") : t("noHabits")}</p>`}
-    </section>`;
-  }).join("");
-
-  el.week.scrollLeft = scroll;
-  if (scrollTarget != null) el.week.scrollTo({ left: scrollTarget, behavior: "smooth" });
-  if (focusedKey) el.week.querySelector(`[data-k="${CSS.escape(focusedKey)}"]`)?.focus({ preventScroll: true });
-}
-
-function renderStrip() {
-  const tKey = toKey(today());
-  el.strip.innerHTML = weekDates().map((d, i) => {
-    const { done, total, key } = dayStats(d);
-    const cls = ["strip-day"];
-    if (key === tKey) cls.push("is-today");
-    if (total && done === total) cls.push("is-complete");
-    return `<button class="${cls.join(" ")}" type="button" role="tab" data-idx="${i}" aria-selected="${i === state.activeIdx}"
-      aria-label="${N().long[i]} ${d.getDate()}">
-      <span class="strip-dow">${N().short[i]}</span><span class="strip-num">${d.getDate()}</span></button>`;
-  }).join("");
-}
-
-function renderIndex() {
-  if (drag.active) { drag.pending = true; return; }   // nie przerywamy przeciągania
-  el.habitsCount.textContent = String(state.habits.filter((h) => !isEvent(h)).length);
-  if (!state.habits.length) {
-    el.index.innerHTML = `<li class="index-empty">${t("indexEmpty")}</li>`;
-    el.eventsSection.hidden = true;
-    el.events.innerHTML = "";
-    return;
-  }
-  const habits = state.habits.filter((h) => !isEvent(h));
-  const tKey = toKey(today());
-  const events = state.habits.filter(isEvent).sort((x, y) => x.date.localeCompare(y.date));
-  // nadchodzące najpierw, minione na końcu
-  const upcoming = events.filter((h) => h.date >= tKey);
-  const past = events.filter((h) => h.date < tKey).reverse();
-
-  const freshAttr = (h) => {
-    const s = motion.fresh.has(h.id) ? shiftFor(motion.fresh.get(h.id), 1200) : null;
-    return s ? ` is-new" style="--anim-shift:${s}` : "";
-  };
-  const habitRow = (h, i) => `
-    <li class="index-row${freshAttr(h)}" data-id="${esc(h.id)}">
-      <span class="index-no">${String(i + 1).padStart(2, "0")}</span>
-      <span class="index-name">${esc(h.name)}</span>
-      <span class="index-days" aria-label="${t("daysAria", { d: h.days.map((d) => N().short[d - 1]).join(", ") })}">
-        ${N().letter.map((l, j) => `<span class="${h.days.includes(j + 1) ? "on" : "off"}" aria-hidden="true">${l}</span>`).join("")}
-      </span>
-      <button class="btn btn-sm" type="button" data-edit="${esc(h.id)}">${t("edit")}</button>
-    </li>`;
-
-  const eventRow = (h) => {
-    const d = fromKey(h.date);
-    return `
-    <li class="index-row ${h.date < tKey ? "is-past" : ""}${freshAttr(h)}">
-      <span class="index-no index-date"><b>${d.getDate()}</b>${N().monShort[d.getMonth()]}</span>
-      <span class="index-name">${esc(h.name)}</span>
-      <span class="index-when">${N().long[isoDow(d) - 1]}${d.getFullYear() !== today().getFullYear() ? " " + d.getFullYear() : ""}</span>
-      <button class="btn btn-sm" type="button" data-edit="${esc(h.id)}">${t("edit")}</button>
-    </li>`;
-  };
-
-  el.index.innerHTML = habits.length
-    ? habits.map(habitRow).join("")
-    : `<li class="index-empty">${t("noRecurring")}</li>`;
-  el.eventsSection.hidden = !events.length;
-  el.events.innerHTML = [...upcoming, ...past].map(eventRow).join("");
-}
-
-// ---------- szybkie zadania ----------
-function renderTodos() {
-  const ids = new Set(todos.map((x) => x.id));
-  for (const id of leavingTodos.keys()) if (!ids.has(id)) leavingTodos.delete(id);
-  if (!todos.length) { el.todoList.innerHTML = `<li class="todo-empty">${t("todoEmpty")}</li>`; return; }
-  el.todoList.innerHTML = todos.map((x) => {
-    const t0 = leavingTodos.get(x.id);
-    const shift = t0 != null ? shiftFor(t0, 900) : null;
-    const fresh = motion.fresh.has(x.id) ? shiftFor(motion.fresh.get(x.id), 1200) : null;
-    const liCls = ["todo-item"];
-    if (t0 != null) liCls.push("is-leaving");
-    if (fresh) liCls.push("is-new");
-    const style = t0 != null ? ` style="--anim-shift:${shift ?? "-900ms"}"` : fresh ? ` style="--anim-shift:${fresh}"` : "";
-    return `<li class="${liCls.join(" ")}"${style}><button class="habit${t0 != null ? " just-checked" : ""}" type="button" aria-pressed="${t0 != null}" data-todo="${esc(x.id)}"${t0 != null ? ` style="--anim-shift:${shift ?? "-900ms"}"` : ""}>
-      <span class="box" aria-hidden="true"></span><span class="habit-name"><span class="habit-text">${esc(x.text)}</span></span></button></li>`;
-  }).join("");
-}
-el.todoForm.addEventListener("submit", (e) => {
-  e.preventDefault();
-  const text = el.todoInput.value.trim().replace(/\s+/g, " ");
-  if (!text) return;
-  el.todoInput.value = "";
-  Promise.resolve(store.addTodo(text)).catch((err) => console.error("Zapis zadania nieudany", err));
-});
-el.todoList.addEventListener("click", (e) => {
-  const b = e.target.closest("[data-todo]");
-  if (!b) return;
-  const id = b.dataset.todo;
-  if (leavingTodos.has(id)) return;
-  leavingTodos.set(id, now());
-  if (navigator.vibrate && isMobile()) navigator.vibrate(8);
-  renderTodos();
-  setTimeout(() => {
-    Promise.resolve(store.completeTodo(id)).catch((err) => { console.error("Usunięcie zadania nieudane", err); leavingTodos.delete(id); renderTodos(); });
-  }, 850);
-});
-
-// ---------- sekcje zwijane ----------
-function setupCollapse(toggle, body, onOpen) {
-  toggle.addEventListener("click", () => {
-    const open = toggle.getAttribute("aria-expanded") !== "true";
-    toggle.setAttribute("aria-expanded", String(open));
-    body.hidden = !open;
-    if (open) onOpen?.();
-  });
-}
-setupCollapse(el.habitsToggle, el.habitsBody);
-setupCollapse(el.statsToggle, el.statsBody, () => loadStats());
-
-// ---------- statystyki ----------
-const STATS_DAYS = 84;   // 12 tygodni
-const stats = { history: null, loading: false, from: "" };
-
-async function loadStats() {
-  const from = toKey(addDays(startOfWeek(today()), -77));
-  const to = toKey(today());
-  stats.loading = true; stats.from = from;
-  renderStats();
-  try { stats.history = await store.getDone(from, to); }
-  catch (e) { console.error("Statystyki", e); stats.history = new Set(); }
-  stats.loading = false;
-  renderStats();
-}
-
-function computeStats() {
-  const habits = state.habits.filter((h) => !isEvent(h));
-  const wk0 = toKey(state.weekStart), wk1 = toKey(addDays(state.weekStart, 6));
-  const isDone = (id, key) => (key >= wk0 && key <= wk1 ? state.done.has(`${id}|${key}`) : stats.history.has(`${id}|${key}`));
-  const t0 = today();
-  const first = addDays(startOfWeek(t0), -77);
-  const days = [];
-  for (let d = first; d <= t0; d = addDays(d, 1)) {
-    const key = toKey(d), dow = isoDow(d);
-    const planned = habits.filter((h) => (h.days || []).includes(dow) && (!h.start || key >= h.start));
-    const done = planned.filter((h) => isDone(h.id, key)).length;
-    days.push({ d, key, planned: planned.length, done, plannedIds: planned.map((h) => h.id) });
-  }
-  const rate = (n) => {
-    const part = days.slice(-n); const p = part.reduce((a, x) => a + x.planned, 0);
-    return p ? Math.round(100 * part.reduce((a, x) => a + x.done, 0) / p) : null;
-  };
-  // serie: dni z planem, w których wszystko zrobione (dziś, jeśli jeszcze niezamknięte, nie przerywa serii)
-  let cur = 0, best = 0, run = 0;
-  for (const x of days) {
-    if (!x.planned) continue;
-    if (x.done === x.planned) { run++; best = Math.max(best, run); } else if (x.key !== toKey(t0)) run = 0;
-  }
-  for (let i = days.length - 1; i >= 0; i--) {
-    const x = days[i];
-    if (!x.planned) continue;
-    if (x.done === x.planned) cur++;
-    else if (x.key === toKey(t0)) continue;
-    else break;
-  }
-  // tygodnie
-  const weeks = [];
-  for (let w = 0; w < 12; w++) {
-    const part = days.slice(w * 7, w * 7 + 7);
-    const p = part.reduce((a, x) => a + x.planned, 0), dn = part.reduce((a, x) => a + x.done, 0);
-    weeks.push({ no: isoWeek(addDays(part[0].d, 3)), pct: p ? Math.round(100 * dn / p) : null });
-  }
-  // nawyki — 30 dni
-  const last30 = days.slice(-30);
-  const perHabit = habits.map((h) => {
-    let p = 0, dn = 0;
-    for (const x of last30) if (x.plannedIds.includes(h.id)) { p++; if (isDone(h.id, x.key)) dn++; }
-    return { name: h.name, pct: p ? Math.round(100 * dn / p) : null, done: dn, planned: p };
-  });
-  return { days, weeks, perHabit, cur, best, r7: rate(7), r30: rate(30) };
-}
-
-function renderStats() {
-  if (stats.loading || !stats.history) { el.statsBody.innerHTML = `<p class="index-empty">${t("statsLoading")}</p>`; return; }
-  if (!state.habits.some((h) => !isEvent(h))) { el.statsBody.innerHTML = `<p class="index-empty">${t("statsEmpty")}</p>`; return; }
-  const s = computeStats();
-  const pct = (v) => (v == null ? "—" : `${v}%`);
-  const kpi = (label, val, unit = "") => `<div class="kpi"><span class="kpi-label">${label}</span><span class="kpi-val">${val}${unit ? `<small>${unit}</small>` : ""}</span></div>`;
-
-  // wykres tygodniowy (słupki)
-  const W = isMobile() ? 340 : 600, H = isMobile() ? 190 : 200, padL = 34, padB = 26, padT = 18, bw = (W - padL) / 12;
-  const y = (v) => padT + (H - padT - padB) * (1 - v / 100);
-  let bars = [0, 50, 100].map((g) => `<line class="grid" x1="${padL}" x2="${W}" y1="${y(g)}" y2="${y(g)}"/><text class="axis" x="${padL - 6}" y="${y(g) + 4}" text-anchor="end">${g}%</text>`).join("");
-  s.weeks.forEach((w, i) => {
-    const x = padL + i * bw + bw * 0.18, bwi = bw * 0.64;
-    if (w.pct != null) {
-      const top = y(Math.max(w.pct, 1));
-      bars += `<rect class="bar${i === 11 ? " now" : ""}" x="${x.toFixed(1)}" y="${top.toFixed(1)}" width="${bwi.toFixed(1)}" height="${(y(0) - top).toFixed(1)}" rx="3"><title>${t("weekShort")}${w.no}: ${w.pct}%</title></rect>`;
-      if (i === 11 || i === 0 || w.pct === Math.max(...s.weeks.map((q) => q.pct ?? -1))) bars += `<text class="val" x="${(x + bwi / 2).toFixed(1)}" y="${(top - 6).toFixed(1)}" text-anchor="middle">${w.pct}%</text>`;
+async function signIn() {
+  S.signInBusy = true; S.signInError = null; render();
+  try {
+    await signInWithPopup(auth, googleProvider);
+  } catch (e) {
+    if (!IGNORED_ERRORS.includes(e?.code)) {
+      console.error(e);
+      S.signInError = ERROR_MESSAGES[e?.code] ?? "Logowanie się nie udało. Spróbuj ponownie.";
     }
-    if (i % 2 === 1 || i === 11) bars += `<text class="axis" x="${(x + bwi / 2).toFixed(1)}" y="${H - 8}" text-anchor="middle">${t("weekShort")}${w.no}</text>`;
-  });
-  const weekly = `<svg class="chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="${t("chWeekly")}">${bars}</svg>`;
-
-  // mapa ciepła: 12 kolumn (tygodnie) × 7 wierszy (dni)
-  const cs = 18, gap = 4, lw = 22, hw = lw + 12 * (cs + gap), hh = 7 * (cs + gap);
-  const tKey = toKey(today());
-  let cells = N().letter.map((l, r) => (r % 2 === 0 ? `<text class="axis" x="0" y="${r * (cs + gap) + cs - 4}">${l}</text>` : "")).join("");
-  s.days.forEach((x, i) => {
-    const c = Math.floor(i / 7), r = i % 7;
-    const cx = lw + c * (cs + gap), cy = r * (cs + gap);
-    let cls = "cell empty";
-    if (x.planned) {
-      const ratio = x.done / x.planned;
-      cls = ratio === 0 ? "cell zero" : `cell l${ratio >= 1 ? 4 : ratio >= .66 ? 3 : ratio >= .33 ? 2 : 1}`;
-    }
-    if (x.key === tKey) cls += " today";
-    cells += `<rect class="${cls}" x="${cx}" y="${cy}" width="${cs}" height="${cs}" rx="3"><title>${x.d.getDate()} ${N().monShort[x.d.getMonth()]}: ${x.done}/${x.planned}</title></rect>`;
-  });
-  const legend = `<div class="heat-legend"><span>${t("less")}</span><i class="lg zero"></i><i class="lg l1"></i><i class="lg l2"></i><i class="lg l3"></i><i class="lg l4"></i><span>${t("more")}</span></div>`;
-  const heat = `<svg class="chart-svg heat" viewBox="0 0 ${hw} ${hh}" role="img" aria-label="${t("chHeat")}">${cells}</svg>${legend}`;
-
-  // nawyki — poziome paski
-  const hb = s.perHabit.map((h) => `<li class="hbar"><span class="hbar-name">${esc(h.name)}</span>
-      <span class="hbar-track"><span class="hbar-fill" style="width:${h.pct ?? 0}%"></span></span>
-      <span class="hbar-val">${pct(h.pct)}</span></li>`).join("");
-
-  el.statsBody.innerHTML = `
-    <div class="stats-kpis">
-      ${kpi(t("kStreak"), s.cur, t("daysUnit"))}
-      ${kpi(t("kBest"), s.best, t("daysUnit"))}
-      ${kpi(t("k7"), pct(s.r7))}
-      ${kpi(t("k30"), pct(s.r30))}
-    </div>
-    <div class="stats-charts">
-      <figure class="chart"><figcaption class="field-label">${t("chWeekly")}</figcaption>${weekly}</figure>
-      <figure class="chart"><figcaption class="field-label">${t("chHeat")}</figcaption>${heat}</figure>
-    </div>
-    <figure class="chart"><figcaption class="field-label">${t("chHabits")}</figcaption><ul class="hbars">${hb}</ul></figure>`;
+  } finally {
+    S.signInBusy = false; render();
+  }
 }
 
-// ---------- zmiana kolejności nawyków (przeciąganie) ----------
-// Komputer: złap myszką i przesuń. Telefon: przytrzymaj palcem ~0,4 s i przesuń.
-el.index.addEventListener("pointerdown", (e) => {
-  const row = e.target.closest(".index-row[data-id]");
-  if (!row || e.target.closest("button") || drag.row) return;
-  if (e.pointerType === "mouse" && e.button !== 0) return;
-  Object.assign(drag, { row, pointerId: e.pointerId, type: e.pointerType, startX: e.clientX, startY: e.clientY,
-    lastY: e.clientY, startScroll: window.scrollY, active: false, pending: false });
-  if (e.pointerType === "mouse") e.preventDefault();          // bez zaznaczania tekstu
+// ---------- ekrany ----------
+function screen() {
+  if (S.user === undefined) return ["loading"];
+  if (!S.user) return ["login"];
+  if (S.error) return ["error"];
+  if (!S.profileLoaded || !S.daysLoaded) return ["loading"];
+  if (!S.profile || S.editing) return ["onboarding", S.ob?.step ?? 0];
+  return ["home"];
+}
+
+/** force=false: nie przerysowuj ankiety, gdy użytkownik w niej pisze. */
+function render(force = false) {
+  const [name, step] = screen();
+  const key = `${name}:${step ?? ""}`;
+  if (name === "onboarding" && key === lastKey && !force) return;
+  lastKey = key;
+  if (name === "loading") root.innerHTML = `<main class="center-screen"><p class="brand pulse">${BRAND}</p></main>`;
+  else if (name === "login") root.innerHTML = loginView();
+  else if (name === "error") root.innerHTML = `<main class="center-screen"><p class="brand">${BRAND}</p><p class="error">${esc(S.error)}</p></main>`;
+  else if (name === "onboarding") root.innerHTML = onboardingView();
+  else root.innerHTML = homeView();
+}
+
+function loginView() {
+  return `<main class="center-screen login">
+    <p class="brand">${BRAND}</p>
+    <h1>Rzuć palenie. Dzień po dniu.</h1>
+    <p class="muted">Odhaczasz kolejne dni bez palenia i widzisz, ile już zyskałeś: pieniędzy, zdrowia i wolnego czasu.</p>
+    <button class="primary" data-action="sign-in" ${S.signInBusy ? "disabled" : ""}>Zaloguj się przez Google</button>
+    ${S.signInError ? `<p class="error" role="alert">${esc(S.signInError)}</p>` : ""}
+  </main>`;
+}
+
+// ---------- ankieta ----------
+function newDraft(p) {
+  return {
+    step: 0,
+    type: p?.type ?? null,
+    amount: p ? String(p.amount).replace(".", ",") : "",
+    money: p ? String(p.money).replace(".", ",") : "",
+    period: p?.period ?? "week",
+    startChoice: p ? "other" : "today",
+    quitDate: p?.quitDate ?? todayKey(),
+  };
+}
+const OB_STEPS = ["type", "amount", "money", "start", "summary"];
+
+function obValid(d, step) {
+  const s = OB_STEPS[step];
+  if (s === "type") return !!d.type;
+  if (s === "amount") { const n = num(d.amount); return n !== null && !Number.isNaN(n) && n > 0 && n <= 500; }
+  if (s === "money") { const n = num(d.money); return n !== null && !Number.isNaN(n) && n >= 0 && n <= 100000; }
+  if (s === "start") return d.quitDate <= todayKey() && d.quitDate >= addDays(todayKey(), -3650);
+  return true;
+}
+
+function draftProfile(d) {
+  return {
+    type: d.type,
+    amount: num(d.amount),
+    money: num(d.money),
+    period: d.period,
+    quitDate: d.startChoice === "today" ? todayKey() : d.startChoice === "yesterday" ? addDays(todayKey(), -1) : d.quitDate,
+    createdAt: S.profile?.createdAt ?? new Date().toISOString(),
+  };
+}
+
+function chips(field, options, value) {
+  return `<div class="chips" role="radiogroup">${options.map((o) =>
+    `<button type="button" role="radio" aria-checked="${o.value === value}" class="${o.value === value ? "selected" : ""}" data-action="ob-set" data-field="${field}" data-value="${esc(o.value)}">${esc(o.label)}</button>`).join("")}</div>`;
+}
+
+function onboardingView() {
+  if (!S.ob) S.ob = newDraft(S.editing ? S.profile : null);
+  const d = S.ob;
+  const cur = OB_STEPS[d.step];
+  const t = d.type ? typeOf(d.type) : null;
+  let body = "";
+
+  if (cur === "type") {
+    body = step("Co palisz?", "Jeśli kilka rzeczy, wybierz to, czego używasz najczęściej.", `
+      <div class="choice-list">${TYPES.map((x) => `
+        <button class="choice ${d.type === x.id ? "selected" : ""}" data-action="ob-set" data-field="type" data-value="${x.id}">
+          <strong>${x.title}</strong><span>${x.text}</span>
+        </button>`).join("")}</div>`);
+  }
+  if (cur === "amount") {
+    body = step(t.amountQ, "Na tej podstawie policzymy, ile odpuszczasz każdego dnia.", `
+      <div class="field" role="group" aria-label="${esc(t.amountQ)}">
+        ${chips("amount", t.chips.map((c) => ({ value: String(c), label: String(c) })), d.amount)}
+      </div>
+      <label class="field"><span class="field-label">Albo wpisz</span>
+        <div class="input-unit"><input inputmode="decimal" data-input="amount" placeholder="np. ${t.chips[3]}" value="${esc(d.amount)}"><span>${t.unit}</span></div>
+        <span class="field-hint">${t.amountHint}</span>
+      </label>`);
+  }
+  if (cur === "money") {
+    body = step("Ile wydawałeś na palenie?", "Wystarczy z grubsza. Zobaczysz, ile zostaje Ci w kieszeni.", `
+      <label class="field"><span class="field-label">Kwota</span>
+        <div class="input-unit"><input inputmode="decimal" data-input="money" placeholder="np. 120" value="${esc(d.money)}"><span>zł</span></div>
+      </label>
+      <div class="field" role="group" aria-label="Jak często"><span class="field-label">Jak często</span>
+        ${chips("period", PERIODS.map((p) => ({ value: p.id, label: p.label })), d.period)}
+      </div>`);
+  }
+  if (cur === "start") {
+    body = step("Od kiedy nie palisz?", "Wcześniejsze dni możesz potem odhaczyć wstecz.", `
+      <div class="field" role="group" aria-label="Początek">
+        ${chips("startChoice", [{ value: "today", label: "Od dziś" }, { value: "yesterday", label: "Od wczoraj" }, { value: "other", label: "Inna data" }], d.startChoice)}
+      </div>
+      ${d.startChoice === "other" ? `<label class="field"><span class="field-label">Data</span>
+        <input type="date" data-input="quitDate" max="${todayKey()}" value="${esc(d.quitDate)}"></label>` : ""}`);
+  }
+  if (cur === "summary") {
+    const p = draftProfile(d);
+    const cpd = costPerDay(p), ppd = perDay(p);
+    body = step("Tyle zyskujesz", "Każdy odhaczony dzień dokłada się do tych liczb.", `
+      <div class="pace-table">
+        <div class="pace-row"><span>Każdy dzień</span><strong>${money(cpd)}</strong><em>${unitText(ppd, p)} mniej</em></div>
+        <div class="pace-row"><span>Miesiąc</span><strong>${money(cpd * 30.44)}</strong><em>${unitText(ppd * 30.44, p)} mniej</em></div>
+        <div class="pace-row"><span>Rok</span><strong>${money(cpd * 365)}</strong><em>${unitText(ppd * 365, p)} mniej</em></div>
+      </div>
+      <p class="note muted">Start: ${formatDate(p.quitDate)}.</p>`);
+  }
+
+  const left = d.step > 0
+    ? `<button class="icon-btn" data-action="ob-back" aria-label="Wstecz">${icon("back")}</button>`
+    : S.editing ? `<button class="text-btn link" data-action="ob-cancel">Anuluj</button>` : "<span></span>";
+
+  return `<main class="onboarding">
+    <div class="ob-top">${left}
+      <div class="ob-progress" role="progressbar" aria-valuemin="1" aria-valuemax="${OB_STEPS.length}" aria-valuenow="${d.step + 1}">
+        ${OB_STEPS.map((_, i) => `<span class="${i <= d.step ? "on" : ""}"></span>`).join("")}
+      </div><span></span>
+    </div>
+    ${body}
+    <div class="ob-actions">
+      <button class="primary" data-action="ob-next" ${obValid(d, d.step) ? "" : "disabled"}>${cur === "summary" ? (S.editing ? "Zapisz" : "Zaczynam") : "Dalej"}</button>
+    </div>
+  </main>`;
+}
+const step = (title, lead, fields) =>
+  `<section class="ob-step"><h1>${title}</h1>${lead ? `<p class="lead">${lead}</p>` : ""}<div class="ob-fields">${fields}</div></section>`;
+
+function refreshObButton() {
+  const b = root.querySelector('[data-action="ob-next"]');
+  if (b) b.disabled = !obValid(S.ob, S.ob.step);
+}
+
+// ---------- ekran główny ----------
+function homeView() {
+  const tabs = [{ id: "today", label: "Dziś" }, { id: "history", label: "Postępy" }];
+  return `<div class="app">
+    <main class="content">${S.tab === "today" ? todayView() : historyView()}</main>
+    <nav class="tabbar" aria-label="Nawigacja">${tabs.map((t) => `
+      <button class="tab ${S.tab === t.id ? "active" : ""}" data-action="tab" data-tab="${t.id}" ${S.tab === t.id ? 'aria-current="page"' : ""}>
+        ${icon(t.id)}<span>${t.label}</span></button>`).join("")}
+    </nav>
+    ${sheetView()}
+    ${S.toast ? `<div class="toast" role="status">${esc(S.toast)}</div>` : ""}
+  </div>`;
+}
+
+const settingsBtn = () => `<button class="icon-btn" data-action="open" data-sheet="settings" aria-label="Ustawienia">${icon("gear", 20)}</button>`;
+
+function todayView() {
+  const p = P();
+  const sel = S.selected;
+  const st = statusOf(sel);
+  const s = streak();
+  const beforeQuit = sel < p.quitDate;
+  const future = sel > S.today;
+  const isToday = sel === S.today;
+  const clean = cleanDays();
+  const dayIdx = daysBetween(p.quitDate, sel);
+
+  const heroState = st === "clean" ? "is-done" : st === "slip" ? "is-slip" : "";
+  const tickLabel = isToday ? "Dziś nie palę" : "Ten dzień bez palenia";
+  let heroAction = "";
+  if (future) heroAction = `<p class="muted">Ten dzień jeszcze przed Tobą.</p>`;
+  else if (beforeQuit) heroAction = `<p class="muted">To dzień przed startem (${formatShort(p.quitDate)}).</p>`;
   else {
-    row.classList.add("is-pressing");
-    drag.timer = setTimeout(beginDrag, 380);
+    heroAction = `<div class="item-main">
+        <button class="tick tick-lg ${st === "clean" ? "done" : ""}" data-action="toggle-clean" aria-pressed="${st === "clean"}" aria-label="${tickLabel}">${icon("check", 26)}</button>
+        <div class="item-text">
+          <h2>${st === "clean" ? (isToday ? "Dziś bez palenia 💪" : "Bez palenia ✓") : st === "slip" ? "Zdarzyło się zapalić" : tickLabel}</h2>
+          <p class="muted small">${st === "clean" ? "Odhaczone. Tak trzymaj." : st === "slip" ? "Nie przekreślaj wszystkiego — liczy się następny dzień." : "Odhacz, gdy dzień jest czysty."}</p>
+        </div>
+      </div>
+      ${st !== "clean" ? `<button class="link small ${st === "slip" ? "" : "danger-link"}" data-action="slip">${st === "slip" ? "Cofnij — nie paliłem" : "Zapaliłem"}</button>` : ""}`;
   }
-});
 
-window.addEventListener("pointermove", (e) => {
-  if (!drag.row || e.pointerId !== drag.pointerId) return;
-  drag.lastY = e.clientY;
-  if (!drag.active) {
-    const moved = Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY);
-    if (drag.type === "mouse") { if (moved > 4) beginDrag(); else return; }
-    else { if (moved > 8) resetDrag(); return; }               // palec ruszył przed czasem = zwykłe przewijanie
+  return `<div class="page">
+    <header class="page-head">
+      <div>
+        <p class="eyebrow">${relativeLabel(sel, S.today)}${!beforeQuit && !future ? ` · dzień ${dayIdx + 1}` : ""}</p>
+        <h1>${cap(formatLong(sel))}</h1>
+      </div>
+      ${settingsBtn()}
+    </header>
+
+    ${weekStrip()}
+
+    <section class="card hero ${heroState}">
+      <div class="hero-count">
+        <strong>${s}</strong>
+        <span>${s === 1 ? "dzień" : "dni"} z rzędu bez palenia</span>
+      </div>
+      ${heroAction}
+    </section>
+
+    <section class="card quote-card">
+      <p class="eyebrow">${icon("flame", 14)} Na dziś</p>
+      <blockquote>${esc(quoteFor(daysBetween("2026-01-01", sel)))}</blockquote>
+      <button class="link small" data-action="next-quote">${icon("refresh", 14)} Inny tekst</button>
+    </section>
+
+    <div class="stats">
+      <div class="stat stat-hero">
+        <span class="stat-label">Zaoszczędzone</span>
+        <span class="stat-value">${money(clean * costPerDay())}</span>
+        <span class="muted small">za ${clean} ${daysWord(clean)} bez palenia</span>
+      </div>
+      <div class="stat">
+        <span class="stat-label">Odpuszczone</span>
+        <span class="stat-value">${fmtNum(clean * perDay())}</span>
+        <span class="muted small">${typeOf(p.type).id === "epapieros" ? "ml liquidu" : plural(clean * perDay(), typeOf(p.type).forms)}</span>
+      </div>
+      <div class="stat">
+        <span class="stat-label">Najdłuższa seria</span>
+        <span class="stat-value">${bestStreak()}</span>
+        <span class="muted small">${daysWord(bestStreak())}</span>
+      </div>
+    </div>
+
+    <button class="secondary sos-btn" data-action="open" data-sheet="sos">${icon("wind", 20)} Mam ochotę zapalić</button>
+  </div>`;
+}
+
+function weekStrip() {
+  const days = weekDays(S.selected);
+  const p = P();
+  return `<div class="week">
+    <button class="icon-btn" data-action="week" data-dir="-1" aria-label="Poprzedni tydzień">${icon("back", 18)}</button>
+    <div class="week-days">${days.map((k, i) => {
+      const st = statusOf(k);
+      const state = k > S.today || k < p.quitDate ? "rest" : st === "clean" ? "done" : st === "slip" ? "missed" : "pending";
+      return `<button class="wd ${state} ${k === S.selected ? "selected" : ""} ${k === S.today ? "today" : ""}" data-action="select" data-day="${k}"
+          aria-label="${WEEKDAYS_SHORT[i]} ${formatShort(k)}" ${k === S.selected ? 'aria-current="date"' : ""}>
+          <span class="wd-name">${WEEKDAYS_SHORT[i]}</span>
+          <span class="wd-num">${dayNumber(k)}</span>
+          <span class="wd-dots">${st ? `<i class="on ${st === "slip" ? "slip" : ""}"></i>` : ""}</span>
+        </button>`;
+    }).join("")}</div>
+    <button class="icon-btn" data-action="week" data-dir="1" aria-label="Następny tydzień">${icon("chevron", 18)}</button>
+    ${S.selected !== S.today ? `<button class="link today-link" data-action="select" data-day="${S.today}">Wróć do dziś</button>` : ""}
+  </div>`;
+}
+
+const WEEKS = 8;
+function historyView() {
+  const p = P();
+  const s = streak();
+  const clean = cleanDays();
+  const since = daysBetween(p.quitDate, S.today) + 1;
+  const firstWeek = addDays(weekStart(S.today), -7 * (WEEKS - 1));
+  const weeks = Array.from({ length: WEEKS }, (_, i) => weekDays(addDays(firstWeek, 7 * i))).reverse();
+
+  // początek obecnej serii — od niego liczymy zmiany w organizmie
+  const serieDays = s;
+  const ms = milestonesFor(p.type);
+
+  return `<div class="page">
+    <header class="page-head">
+      <div><p class="eyebrow">Postępy</p><h1>Jak idzie</h1></div>
+      ${settingsBtn()}
+    </header>
+
+    <div class="stats">
+      <div class="stat stat-hero">
+        <span class="stat-label">${icon("flame", 16)} Seria</span>
+        <span class="stat-value">${s}</span>
+        <span class="muted small">${daysWord(s)} z rzędu bez palenia</span>
+      </div>
+      <div class="stat">
+        <span class="stat-label">Dni bez palenia</span>
+        <span class="stat-value">${clean}<small>/${since}</small></span>
+        <span class="muted small">od ${formatShort(p.quitDate)}</span>
+      </div>
+      <div class="stat">
+        <span class="stat-label">Zaoszczędzone</span>
+        <span class="stat-value">${money(clean * costPerDay())}</span>
+        <span class="muted small">${money(costPerDay() * 30.44)} miesięcznie</span>
+      </div>
+      <div class="stat">
+        <span class="stat-label">Wpadki</span>
+        <span class="stat-value">${slipDays()}</span>
+        <span class="muted small">${slipDays() ? "każda to lekcja" : "zero — brawo"}</span>
+      </div>
+    </div>
+
+    <section class="card grid-card">
+      <div class="grid-row grid-head"><span></span>${WEEKDAYS_SHORT.map((d) => `<span>${d}</span>`).join("")}</div>
+      ${weeks.map((w) => `<div class="grid-row"><span class="grid-label">${formatShort(w[0])}</span>${w.map((k) => {
+        const st = statusOf(k);
+        const state = k > S.today ? "future" : k < p.quitDate ? "off" : st === "clean" ? "done" : st === "slip" ? "missed" : "open";
+        return `<button class="cell ${state} ${k === S.today ? "today" : ""}" data-action="open-day" data-day="${k}" aria-label="${formatShort(k)}" title="${formatShort(k)}"></button>`;
+      }).join("")}</div>`).join("")}
+      <div class="legend small muted">
+        <span><i class="cell done"></i> bez palenia</span>
+        <span><i class="cell missed"></i> wpadka</span>
+        <span><i class="cell open"></i> nieodhaczony</span>
+      </div>
+    </section>
+
+    <div class="section-head"><h2>Co się zmienia</h2></div>
+    <section class="card list milestones">
+      ${ms.map((m) => {
+        const pct = Math.min(100, Math.round((serieDays / m.day) * 100));
+        const done = serieDays >= m.day;
+        return `<div class="list-row ms-row ${done ? "ms-done" : ""}">
+          <div class="ms-text">
+            <p class="list-title">${done ? "✓ " : ""}${m.title}</p>
+            <p class="muted small">${m.text}</p>
+            <div class="ms-bar"><i style="width:${pct}%"></i></div>
+          </div>
+          <span class="ms-day small">${m.day} ${daysWord(m.day)}</span>
+        </div>`;
+      }).join("")}
+    </section>
+    <p class="muted small">Liczone od początku obecnej serii. Orientacyjnie — u każdego przebiega to trochę inaczej.</p>
+  </div>`;
+}
+
+// ---------- arkusze ----------
+let sosTimer = 0;
+let sosEnd = 0;
+
+function sheetView() {
+  if (!S.sheet) return "";
+  let title = "", body = "";
+  if (S.sheet === "settings") {
+    title = "Ustawienia";
+    const set = loadSettings();
+    const dark = isDark(set);
+    const p = P();
+    body = `<div class="form">
+      <div class="field" role="group" aria-label="Motyw"><span>Motyw</span>
+        <div class="segmented" role="radiogroup">${THEMES.map((t) => `
+          <button role="radio" aria-checked="${set.theme === t.id}" class="${set.theme === t.id ? "selected" : ""}" data-action="theme" data-value="${t.id}">${t.label}</button>`).join("")}
+        </div>
+      </div>
+      <div class="field" role="group" aria-label="Kolor akcentu"><span>Kolor akcentu</span>
+        <div class="swatches" role="radiogroup">${ACCENTS.map((a) => `
+          <button role="radio" aria-checked="${set.accent === a.id}" class="swatch ${set.accent === a.id ? "selected" : ""}" data-action="accent" data-value="${a.id}">
+            <span class="swatch-dot" style="background:${dark ? a.dark : a.light}">${set.accent === a.id ? icon("check", 16) : ""}</span>
+            <span class="small">${a.name}</span>
+          </button>`).join("")}
+        </div>
+        <span class="muted small">Wygląd zapisuje się na tym urządzeniu.</span>
+      </div>
+      <div class="field"><span>Twoje dane</span>
+        <p class="small">${typeOf(p.type).title} · ${unitText(p.amount)}${typeOf(p.type).perWeek ? " tygodniowo" : " dziennie"} · ${money(p.money)} ${PERIODS.find((x) => x.id === p.period)?.label ?? ""} · start ${formatShort(p.quitDate)}</p>
+        <button class="secondary" data-action="edit-profile">Zmień dane</button>
+      </div>
+      ${S.confirmReset ? `<div class="confirm">
+          <p class="small">Usunąć wszystkie dane i odhaczone dni? Tego nie da się cofnąć.</p>
+          <div class="row"><button class="danger" data-action="reset-yes">Usuń wszystko</button><button class="secondary" data-action="reset-no">Anuluj</button></div>
+        </div>` : `<button class="link danger-link" data-action="reset">Usuń moje dane i zacznij od nowa</button>`}
+      <p class="muted small">Zalogowano jako ${esc(S.user.displayName ?? S.user.email)}. <button class="link small" data-action="sign-out">Wyloguj</button></p>
+    </div>`;
   }
-  updateDrag();
-});
-window.addEventListener("pointerup", (e) => { if (e.pointerId === drag.pointerId) endDrag(); });
-window.addEventListener("pointercancel", (e) => { if (e.pointerId === drag.pointerId) endDrag(); });
-// w trakcie przeciągania na telefonie blokujemy przewijanie strony i menu długiego przytrzymania
-document.addEventListener("touchmove", (e) => { if (drag.active) e.preventDefault(); }, { passive: false });
-el.index.addEventListener("contextmenu", (e) => { if (drag.row) e.preventDefault(); });
-
-function beginDrag() {
-  clearTimeout(drag.timer);
-  if (!drag.row) return;
-  drag.active = true;
-  drag.rows = [...el.index.querySelectorAll(".index-row[data-id]")];
-  drag.from = drag.to = drag.rows.indexOf(drag.row);
-  drag.slots = drag.rows.map((r) => { const b = r.getBoundingClientRect(); return { top: b.top + window.scrollY, h: b.height }; });
-  drag.row.classList.remove("is-pressing");
-  drag.row.classList.add("is-dragging");
-  document.body.classList.add("is-reordering");
-  if (navigator.vibrate && drag.type !== "mouse") navigator.vibrate(12);
-  autoScroll();
-}
-
-function updateDrag() {
-  const dy = (drag.lastY + window.scrollY) - (drag.startY + drag.startScroll);
-  const me = drag.slots[drag.from];
-  // nie wychodzimy poza listę
-  const minDy = drag.slots[0].top - me.top;
-  const last = drag.slots[drag.slots.length - 1];
-  const maxDy = last.top + last.h - (me.top + me.h);
-  const y = Math.max(minDy, Math.min(maxDy, dy));
-  drag.row.style.transform = `translateY(${y}px)`;
-  const center = me.top + me.h / 2 + y;
-  let to = drag.from;
-  drag.slots.forEach((s, i) => {
-    const c = s.top + s.h / 2;
-    if (i > drag.from && center > c) to = i;
-    if (i < drag.from && center < c && i < to) to = i;
-  });
-  drag.to = to;
-  drag.rows.forEach((r, i) => {
-    if (r === drag.row) return;
-    let shift = 0;
-    if (drag.from < to && i > drag.from && i <= to) shift = -me.h;
-    if (drag.from > to && i >= to && i < drag.from) shift = me.h;
-    r.style.transform = shift ? `translateY(${shift}px)` : "";
-  });
-  // numery na bieżąco zgodne z nową kolejnością
-  const order = drag.rows.slice();
-  order.splice(drag.to, 0, order.splice(drag.from, 1)[0]);
-  order.forEach((r, i) => { const no = r.querySelector(".index-no"); if (no) no.textContent = String(i + 1).padStart(2, "0"); });
-}
-
-// przewijanie strony, gdy palec / kursor jest przy krawędzi ekranu
-function autoScroll() {
-  cancelAnimationFrame(drag.raf);
-  if (!drag.active) return;
-  const edge = 80, h = window.innerHeight;
-  let v = 0;
-  if (drag.lastY < edge) v = -Math.ceil((edge - drag.lastY) / 6);
-  else if (drag.lastY > h - edge) v = Math.ceil((drag.lastY - (h - edge)) / 6);
-  if (v) { window.scrollBy(0, v); updateDrag(); }
-  drag.raf = requestAnimationFrame(autoScroll);
-}
-
-function endDrag() {
-  clearTimeout(drag.timer);
-  cancelAnimationFrame(drag.raf);
-  if (!drag.row) return;
-  const wasActive = drag.active;
-  const { from, to, rows } = drag;
-  drag.row.classList.remove("is-pressing", "is-dragging");
-  document.body.classList.remove("is-reordering");
-  rows.forEach((r) => { r.style.transform = ""; });
-  drag.row = null; drag.active = false;
-  if (wasActive && from !== to) {
-    const ids = rows.map((r) => r.dataset.id);
-    ids.splice(to, 0, ids.splice(from, 1)[0]);
-    // od razu w interfejsie…
-    const pos = new Map(ids.map((id, i) => [id, i + 1]));
-    state.habits = state.habits.map((h) => (pos.has(h.id) ? { ...h, order: pos.get(h.id) } : h))
-      .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-    render();
-    // …i zapis
-    Promise.resolve(store.reorderHabits(ids)).catch((err) => console.error("Zapis kolejności nieudany", err));
-  } else if (drag.pending || wasActive) {
-    renderIndex();
+  if (S.sheet === "sos") {
+    title = "Przeczekaj to";
+    const left = Math.max(0, Math.ceil((sosEnd - Date.now()) / 1000));
+    body = `<div class="form sos">
+      <p class="sos-lead">Ochota zwykle mija po kilku minutach. Daj sobie 3 minuty.</p>
+      <div class="sos-timer" id="sos-timer">${sosEnd ? fmtTimer(left) : "3:00"}</div>
+      ${sosEnd ? `<button class="secondary" data-action="sos-stop">Przerwij</button>` : `<button class="primary" data-action="sos-start">Start — 3 minuty</button>`}
+      <blockquote class="sos-quote">${esc(QUOTES[Math.floor(Math.random() * QUOTES.length)].replace("{money}", money(cleanDays() * costPerDay())).replace("{count}", unitText(cleanDays() * perDay())).replace("{days}", String(streak())).replace("{daysWord}", daysWord(streak())))}</blockquote>
+      <ul class="sos-tips">${SOS_TIPS.map((t) => `<li>${t}</li>`).join("")}</ul>
+    </div>`;
   }
-  drag.pending = false;
+  return `<div class="sheet-backdrop" data-action="close">
+    <section class="sheet" role="dialog" aria-modal="true" aria-label="${title}" data-action="noop">
+      <header class="sheet-head"><h2>${title}</h2>
+        <button class="icon-btn" data-action="close" aria-label="Zamknij">${icon("close")}</button></header>
+      <div class="sheet-body">${body}</div>
+    </section>
+  </div>`;
 }
-function resetDrag() {
-  clearTimeout(drag.timer);
-  drag.row?.classList.remove("is-pressing");
-  drag.row = null; drag.active = false;
-}
-
-// ---------- odhaczanie ----------
-el.week.addEventListener("click", (e) => {
-  const btn = e.target.closest(".habit");
-  if (!btn) return;
-  const k = btn.dataset.k;
-  const sep = k.lastIndexOf("|");
-  const habitId = k.slice(0, sep);
-  const date = k.slice(sep + 1);
-  const next = !state.done.has(k);
-  // natychmiastowa reakcja interfejsu
-  if (next) state.done.add(k); else state.done.delete(k);
-  motion.toggled = next ? { k, t: now() } : null;
-  render();
-  if (navigator.vibrate && isMobile()) navigator.vibrate(8);
-  Promise.resolve(store.setDone(habitId, date, next)).catch((err) => console.error("Zapis nieudany", err));
-});
-
-// ---------- nawigacja tygodnia ----------
-function goWeek(delta) {
-  state.weekStart = addDays(state.weekStart, delta * 7);
-  const isThisWeek = toKey(state.weekStart) === toKey(startOfWeek(today()));
-  state.activeIdx = isThisWeek ? isoDow(today()) - 1 : 0;
-  subscribeWeek();
-  render();
-  scrollToActive(false);
-}
-el.prev.addEventListener("click", () => goWeek(-1));
-el.next.addEventListener("click", () => goWeek(1));
-el.todayBtn.addEventListener("click", () => {
-  const ws = startOfWeek(today());
-  const sameWeek = toKey(ws) === toKey(state.weekStart);
-  state.weekStart = ws;
-  state.activeIdx = isoDow(today()) - 1;
-  if (!sameWeek) subscribeWeek();   // ten sam tydzień — bez ponownego pobierania i przerysowania w trakcie przewijania
-  render();
-  scrollToActive(sameWeek);
-});
-
-// ---------- widok jednego dnia (telefon) ----------
-// Przewijanie programowe: na czas ruchu wyłączamy przyciąganie kart (scroll-snap-stop zatrzymywało
-// przewijanie na pierwszej karcie po drodze) i ignorujemy zdarzenia scroll, które zmieniałyby aktywny dzień.
-function scrollToActive(smooth) {
-  if (!isMobile()) return;
-  const card = el.week.children[state.activeIdx];
-  if (!card) return;
-  scrollTarget = card.offsetLeft - el.week.children[0].offsetLeft;
-  el.week.style.scrollSnapType = "none";
-  el.week.scrollTo({ left: scrollTarget, behavior: smooth ? "smooth" : "auto" });
-  clearTimeout(scrollTimer);
-  scrollTimer = setTimeout(finishScroll, smooth ? 700 : 30);
-}
-function finishScroll() {
-  if (scrollTarget == null) return;
-  el.week.scrollLeft = scrollTarget;   // na wypadek, gdyby ruch został przerwany
-  scrollTarget = null;
-  el.week.style.scrollSnapType = "";
+const fmtTimer = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+function sosTick() {
+  const left = Math.max(0, Math.ceil((sosEnd - Date.now()) / 1000));
+  const el = document.getElementById("sos-timer");
+  if (el) el.textContent = fmtTimer(left);
+  if (left <= 0) {
+    clearInterval(sosTimer); sosEnd = 0;
+    if (navigator.vibrate) navigator.vibrate([60, 40, 60]);
+    S.sheet = null;
+    notify("Udało się — przetrwałeś ochotę 💪");
+  }
 }
 
-el.strip.addEventListener("click", (e) => {
-  const b = e.target.closest(".strip-day");
-  if (!b) return;
-  state.activeIdx = Number(b.dataset.idx);
-  renderStrip();
-  renderHeader();
-  scrollToActive(true);
-});
-
-let scrollRaf = 0;
-el.week.addEventListener("scroll", () => {
-  if (!isMobile() || scrollTarget != null) return;
-  cancelAnimationFrame(scrollRaf);
-  scrollRaf = requestAnimationFrame(() => {
-    const first = el.week.children[0];
-    const second = el.week.children[1];
-    if (!first || !second) return;
-    const step = second.offsetLeft - first.offsetLeft;
-    const idx = Math.max(0, Math.min(6, Math.round(el.week.scrollLeft / step)));
-    if (idx !== state.activeIdx) {
-      state.activeIdx = idx;
-      renderStrip();
-      renderHeader();
+// ---------- zdarzenia ----------
+const actions = {
+  "sign-in": () => signIn(),
+  "sign-out": () => { S.sheet = null; signOut(auth); },
+  tab: (el) => {
+    const t = el.dataset.tab;
+    if (t === "today" && S.tab === "today") S.selected = S.today;
+    S.tab = t; render(); window.scrollTo(0, 0);
+  },
+  select: (el) => { S.selected = el.dataset.day; S.quoteShift = 0; render(); },
+  week: (el) => { S.selected = addDays(S.selected, 7 * Number(el.dataset.dir)); render(); },
+  "open-day": (el) => { if (el.dataset.day > S.today) return; S.selected = el.dataset.day; S.tab = "today"; render(); window.scrollTo(0, 0); },
+  "toggle-clean": () => {
+    const k = S.selected, on = statusOf(k) === "clean";
+    setDay(k, on ? null : "clean");
+    if (navigator.vibrate) navigator.vibrate(10);
+    if (!on) {
+      const s = streak();
+      notify(STREAK_QUOTES[s] && k === S.today ? `${s} ${daysWord(s)} 🔥` : "Odhaczone 💪");
     }
-  });
-}, { passive: true });
+  },
+  slip: () => {
+    const k = S.selected, isSlip = statusOf(k) === "slip";
+    setDay(k, isSlip ? null : "slip");
+    if (!isSlip) notify("Zdarza się. Liczy się następny dzień.");
+  },
+  "next-quote": () => { S.quoteShift++; render(); },
+  open: (el) => { S.sheet = el.dataset.sheet; S.confirmReset = false; render(); },
+  close: () => { S.sheet = null; clearInterval(sosTimer); sosEnd = 0; render(); },
+  noop: () => {},
+  theme: (el) => { updateSettings({ theme: el.dataset.value }); render(); },
+  accent: (el) => { updateSettings({ accent: el.dataset.value }); render(); },
+  reset: () => { S.confirmReset = true; render(); },
+  "reset-no": () => { S.confirmReset = false; render(); },
+  "reset-yes": () => {
+    S.sheet = null; S.confirmReset = false; S.ob = null;
+    deleteAll().catch((e) => { console.error(e); notify("Nie udało się usunąć danych z serwera."); });
+  },
+  "edit-profile": () => { S.sheet = null; S.editing = true; S.ob = newDraft(S.profile); render(); window.scrollTo(0, 0); },
+  "sos-start": () => { sosEnd = Date.now() + 180000; clearInterval(sosTimer); sosTimer = setInterval(sosTick, 500); render(); },
+  "sos-stop": () => { clearInterval(sosTimer); sosEnd = 0; render(); },
 
-// Przesunięcie poza ostatni / pierwszy dzień przełącza tydzień.
-let touchX = null;
-el.week.addEventListener("touchstart", (e) => { touchX = e.touches[0].clientX; }, { passive: true });
-el.week.addEventListener("touchend", (e) => {
-  if (touchX == null || !isMobile()) return;
-  const dx = e.changedTouches[0].clientX - touchX;
-  touchX = null;
-  const max = el.week.scrollWidth - el.week.clientWidth;
-  if (dx < -70 && state.activeIdx === 6 && el.week.scrollLeft >= max - 2) goWeek(1);
-  else if (dx > 70 && state.activeIdx === 0 && el.week.scrollLeft <= 2) {
-    goWeek(-1);
-    state.activeIdx = 6; render(); scrollToActive(false);
-  }
-}, { passive: true });
-
-mobileMq.addEventListener("change", () => scrollToActive(false));
-
-// ---------- okno nawyku ----------
-let pickedDays = new Set();
-
-function renderPicker() {
-  el.picker.innerHTML = N().short.map((l, i) =>
-    `<button type="button" class="day-toggle" data-d="${i + 1}" aria-pressed="${pickedDays.has(i + 1)}" aria-label="${N().long[i]}">${l}</button>`
-  ).join("");
-}
-
-el.picker.addEventListener("click", (e) => {
-  const b = e.target.closest(".day-toggle");
-  if (!b) return;
-  const d = Number(b.dataset.d);
-  pickedDays.has(d) ? pickedDays.delete(d) : pickedDays.add(d);
-  renderPicker();
-});
-
-el.form.querySelector(".presets").addEventListener("click", (e) => {
-  const b = e.target.closest("[data-preset]");
-  if (!b) return;
-  pickedDays = new Set(b.dataset.preset.split(",").map(Number));
-  renderPicker();
-});
-
-// domyślna data wydarzenia: dzień oglądany na telefonie, na komputerze dziś (albo poniedziałek oglądanego tygodnia)
-function defaultEventDate() {
-  const week = weekDates();
-  if (isMobile()) return toKey(week[state.activeIdx]);
-  const t = toKey(today());
-  return week.some((d) => toKey(d) === t) ? t : toKey(week[0]);
-}
-
-function syncDialogMode() {
-  const ev = el.oneoff.checked;
-  const editing = Boolean(state.editingId);
-  el.dateField.hidden = !ev;
-  el.daysField.hidden = ev;
-  el.kicker.textContent = editing ? t("kickerEdit") : ev ? t("kickerOnce") : t("kickerNew");
-  el.title.textContent = editing
-    ? (ev ? t("titleEditEvent") : t("titleEditHabit"))
-    : (ev ? t("titleAddEvent") : t("titleAddHabit"));
-  el.name.placeholder = ev ? t("phEvent") : t("phHabit");
-  el.formError.textContent = "";
-}
-el.oneoff.addEventListener("change", syncDialogMode);
-
-function openDialog(habit = null) {
-  state.editingId = habit?.id ?? null;
-  el.name.value = habit?.name ?? "";
-  const ev = habit ? isEvent(habit) : false;
-  pickedDays = new Set(habit && !ev ? habit.days : []);
-  el.oneoff.checked = ev;
-  el.date.value = ev ? habit.date : defaultEventDate();
-  syncDialogMode();
-  el.del.hidden = !habit;
-  disarmDelete();
-  el.formError.textContent = "";
-  renderPicker();
-  el.dialog.showModal();
-  if (!isMobile()) el.name.focus();
-}
-
-const closeDialog = () => el.dialog.close();
-
-[el.add, el.add2, el.fab].forEach((b) => b.addEventListener("click", () => openDialog()));
-el.close.addEventListener("click", closeDialog);
-el.cancel.addEventListener("click", closeDialog);
-el.dialog.addEventListener("click", (e) => { if (e.target === el.dialog) closeDialog(); });
-
-[el.index, el.events].forEach((list) => list.addEventListener("click", (e) => {
-  const b = e.target.closest("[data-edit]");
-  if (!b) return;
-  const h = state.habits.find((x) => x.id === b.dataset.edit);
-  if (h) openDialog(h);
-}));
-// „+ Dodaj” w sekcji wydarzeń otwiera okno od razu w trybie wydarzenia
-el.addEvent.addEventListener("click", () => { openDialog(); el.oneoff.checked = true; syncDialogMode(); });
-
-el.form.addEventListener("submit", (e) => {
-  e.preventDefault();
-  const name = el.name.value.trim().replace(/\s+/g, " ");
-  const ev = el.oneoff.checked;
-  const days = [...pickedDays].sort((a, b) => a - b);
-  if (!name) { el.formError.textContent = ev ? t("errNameEvent") : t("errNameHabit"); el.name.focus(); return; }
-  if (ev && !/^\d{4}-\d{2}-\d{2}$/.test(el.date.value)) { el.formError.textContent = t("errDate"); return; }
-  if (!ev && !days.length) { el.formError.textContent = t("errDays"); return; }
-
-  const fields = ev
-    ? { name, date: el.date.value, days: [] }
-    // nowy nawyk obowiązuje od poniedziałku bieżącego tygodnia (żeby dało się uzupełnić ostatnie dni)
-    : { name, days, date: null };
-  const prev = state.habits.find((h) => h.id === state.editingId);
-  if (prev && !ev && isEvent(prev)) fields.start = toKey(startOfWeek(today()));
-  const op = state.editingId
-    ? store.updateHabit(state.editingId, fields)
-    : store.addHabit(ev ? fields : { ...fields, start: toKey(startOfWeek(today())) });
-  Promise.resolve(op).catch((err) => console.error("Zapis nieudany", err));
-  closeDialog();
-
-  // po dodaniu wydarzenia pokaż tydzień i dzień, na który wypada
-  if (ev) {
-    const d = fromKey(fields.date);
-    const ws = startOfWeek(d);
-    const changed = toKey(ws) !== toKey(state.weekStart);
-    state.weekStart = ws;
-    state.activeIdx = isoDow(d) - 1;
-    if (changed) subscribeWeek();
+  // ankieta
+  "ob-set": (el) => {
+    if (el.dataset.field === "type" && S.ob.type !== el.dataset.value) S.ob.amount = "";
+    S.ob[el.dataset.field] = el.dataset.value;
+    render(true);
+  },
+  "ob-back": () => { S.ob.step = Math.max(0, S.ob.step - 1); render(); },
+  "ob-cancel": () => { S.editing = false; S.ob = null; render(); },
+  "ob-next": () => {
+    const d = S.ob;
+    if (!obValid(d, d.step)) return;
+    if (d.step < OB_STEPS.length - 1) { d.step++; render(); window.scrollTo(0, 0); return; }
+    const p = draftProfile(d);
+    S.profile = p; S.editing = false; S.ob = null; S.tab = "today"; S.selected = S.today;
     render();
-    scrollToActive(!changed);
-  }
+    setDoc(profileRef(), p).catch((e) => { console.error(e); notify("Serwer nie przyjął zmian."); });
+  },
+};
+
+root.addEventListener("click", (e) => {
+  const el = e.target.closest("[data-action]");
+  if (!el) return;
+  if (el.tagName === "BUTTON") e.preventDefault();
+  actions[el.dataset.action]?.(el, e);
 });
 
-let armTimer = 0;
-function disarmDelete() {
-  clearTimeout(armTimer);
-  el.del.classList.remove("armed");
-  el.del.textContent = t("del");
-}
-el.del.addEventListener("click", () => {
-  if (!el.del.classList.contains("armed")) {
-    el.del.classList.add("armed");
-    el.del.textContent = t("delSure");
-    armTimer = setTimeout(disarmDelete, 3000);
-    return;
-  }
-  const id = state.editingId;
-  disarmDelete();
-  closeDialog();
-  Promise.resolve(store.deleteHabit(id)).catch((err) => console.error("Usuwanie nieudane", err));
-});
-
-// ---------- odświeżenie o północy / po powrocie do aplikacji ----------
-let lastDay = toKey(today());
-document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState !== "visible") return;
-  const now = toKey(today());
-  if (now !== lastDay) {
-    lastDay = now;
-    state.weekStart = startOfWeek(today());
-    state.activeIdx = isoDow(today()) - 1;
-    subscribeWeek();
-    render();
-    scrollToActive(false);
-  }
-});
-
-// ---------- blokada zoomu (iOS ignoruje user-scalable=no w Safari) ----------
-["gesturestart", "gesturechange", "gestureend"].forEach((t) =>
-  document.addEventListener(t, (e) => e.preventDefault(), { passive: false })
-);
-
-// ---------- tryb ciemny ----------
-const themeBtn = document.getElementById("theme-toggle");
-const themeMeta = document.querySelector('meta[name="theme-color"]');
-function syncThemeColor() {
-  const bg = getComputedStyle(document.documentElement).getPropertyValue("--paper").trim();
-  if (bg) themeMeta?.setAttribute("content", bg);
-}
-function applyTheme(theme) {
-  document.documentElement.dataset.theme = theme;
-  syncThemeColor();
-  if (document.getElementById("skin-dialog").open) renderSkins();
-  themeBtn.setAttribute("aria-label", theme === "dark" ? t("toLight") : t("toDark"));
-  themeBtn.setAttribute("aria-pressed", String(theme === "dark"));
-}
-applyTheme(document.documentElement.dataset.theme || "light");
-themeBtn.addEventListener("click", () => {
-  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-  applyTheme(next);
-  try { localStorage.setItem("habits:theme", next); } catch { /* ignoruj */ }
-});
-
-// ---------- motywy ----------
-const skinBtn = document.getElementById("skin-toggle");
-const skinDialog = document.getElementById("skin-dialog");
-const skinList = document.getElementById("skin-list");
-
-function currentSkin() {
-  const s = document.documentElement.dataset.skin;
-  return SKINS.some((x) => x.id === s) ? s : DEFAULT_SKIN;
-}
-function applySkin(id) {
-  document.documentElement.dataset.skin = id;
-  try { localStorage.setItem("habits:skin", id); } catch { /* ignoruj */ }
-  syncThemeColor();
-}
-const glassCtl = document.getElementById("glass-ctl");
-const glassRange = document.getElementById("glass-range");
-const glassVal = document.getElementById("glass-val");
-function readGlass() {
-  try { const g = localStorage.getItem("habits:glass"); if (g !== null && !isNaN(+g)) return Math.max(0, Math.min(100, +g)); } catch { /* ignoruj */ }
-  return 50;
-}
-function applyGlass(v, save) {
-  document.documentElement.style.setProperty("--glass-t", String(1 - v / 100));
-  glassRange.value = String(v);
-  glassRange.style.setProperty("--fill", `${v}%`);
-  glassVal.textContent = `${v}%`;
-  if (save) { try { localStorage.setItem("habits:glass", String(v)); } catch { /* ignoruj */ } }
-}
-applyGlass(readGlass(), false);
-glassRange.addEventListener("input", () => applyGlass(Number(glassRange.value), true));
-
-// gęstość układu (tylko telefon): 0 = zwarty, 100 = luźny
-const densRange = document.getElementById("dens-range");
-const densVal = document.getElementById("dens-val");
-function applyDensity(v, save) {
-  const root = document.documentElement.style;
-  root.setProperty("--d", String(0.65 + v / 100 * 0.7));
-  root.setProperty("--df", String(0.88 + v / 100 * 0.24));
-  root.setProperty("--de", String(0.7 + Math.min(v, 50) / 50 * 0.3));   // wydarzenia: dodatkowo do -30% przy zwartym
-  densRange.value = String(v);
-  densRange.style.setProperty("--fill", `${v}%`);
-  densVal.textContent = `${v}%`;
-  if (save) { try { localStorage.setItem("habits:density", String(v)); } catch { /* ignoruj */ } }
-}
-(() => { let v = 50; try { const s = localStorage.getItem("habits:density"); if (s !== null && !isNaN(+s)) v = +s; } catch { /* ignoruj */ } applyDensity(v, false); })();
-densRange.addEventListener("input", () => { applyDensity(Number(densRange.value), true); scrollToActive(false); });
-
-const HUE_DEFAULT = { marker: 50, pastel: 255 };
-const hueCtl = document.getElementById("hue-ctl");
-const hueRange = document.getElementById("hue-range");
-function readHue(skin) {
-  try { const h = localStorage.getItem("habits:hue:" + skin); if (h !== null && !isNaN(+h)) return +h; } catch { /* ignoruj */ }
-  return HUE_DEFAULT[skin];
-}
-function syncHueCtl() {
-  const skin = currentSkin();
-  hueCtl.hidden = !(skin in HUE_DEFAULT);
-  if (!hueCtl.hidden) hueRange.value = String(readHue(skin));
-}
-hueRange.addEventListener("input", () => {
-  const skin = currentSkin();
-  if (!(skin in HUE_DEFAULT)) return;
-  document.documentElement.style.setProperty(`--hue-${skin}`, hueRange.value);
-  try { localStorage.setItem("habits:hue:" + skin, hueRange.value); } catch { /* ignoruj */ }
-  syncThemeColor();
-  renderSkins();
-});
-
-function renderSkins() {
-  syncHueCtl();
-  glassCtl.hidden = currentSkin() !== "szklo";
-  const mode = document.documentElement.dataset.theme || "light";
-  const cur = currentSkin();
-  const L = document.documentElement.lang === "en" ? "en" : "pl";
-  skinList.innerHTML = SKINS.map((s) => `
-    <button type="button" class="skin-card" data-skin="${s.id}" data-theme="${mode}" aria-pressed="${s.id === cur}">
-      <span class="skin-check" aria-hidden="true">✓</span>
-      <span class="skin-sample">Aa</span>
-      <span class="skin-row"><span class="box on" aria-hidden="true"></span>${esc(t("skinSample"))}</span>
-      <span class="skin-name">${esc(s.name[L])}</span>
-      <span class="skin-desc">${esc(s.desc[L])}</span>
-    </button>`).join("");
-}
-skinBtn.addEventListener("click", () => { renderSkins(); skinDialog.showModal(); });
-document.getElementById("skin-close").addEventListener("click", () => skinDialog.close());
-skinDialog.addEventListener("click", (e) => {
-  if (e.target === skinDialog) { skinDialog.close(); return; }
-  const card = e.target.closest(".skin-card");
-  if (!card) return;
-  const changed = card.dataset.skin !== currentSkin();
-  applySkin(card.dataset.skin);
-  renderSkins();
-  if (changed) {
-    // zamknij okno i pokaż nowy motyw z jego animacją wejścia (od góry strony)
-    skinDialog.close();
-    window.scrollTo({ top: 0, behavior: "auto" });
-    if (!el.app.hidden) playIntro();
-  }
-});
-if (!SKINS.some((x) => x.id === document.documentElement.dataset.skin)) applySkin(DEFAULT_SKIN);
-
-// ---------- język ----------
-const langBtn = document.getElementById("lang-toggle");
-function refreshLang() {
-  applyStatic();
-  langBtn.textContent = t("langBtn");
-  langBtn.setAttribute("aria-label", t("langAria"));
-  applyTheme(document.documentElement.dataset.theme || "light");
-  if (state.user) el.modeNote.textContent = useFirebase
-    ? t("signedIn", { who: state.user.email || state.user.displayName || "—" })
-    : t("localMode");
-  if (skinDialog.open) renderSkins();
-  renderTodos();
-  if (el.dialog.open) { syncDialogMode(); if (el.del.classList.contains("armed")) el.del.textContent = t("delSure"); else el.del.textContent = t("del"); renderPicker(); }
-  render();
-}
-langBtn.addEventListener("click", () => {
-  setLang(document.documentElement.lang === "pl" ? "en" : "pl");
-  refreshLang();
-});
-refreshLang();
-
-// ---------- paralaksa tła (motyw Szkło) ----------
-let parallaxRaf = 0;
-window.addEventListener("scroll", () => {
-  if (document.documentElement.dataset.skin !== "szklo") return;
-  cancelAnimationFrame(parallaxRaf);
-  parallaxRaf = requestAnimationFrame(() => {
-    const py = Math.min(window.scrollY * 0.15, window.innerHeight * 0.3);
-    document.documentElement.style.setProperty("--parallax", `${py.toFixed(1)}px`);
+root.addEventListener("input", (e) => {
+  const f = e.target.dataset?.input;
+  if (!f || !S.ob) return;
+  S.ob[f] = e.target.value;
+  if (f === "amount") root.querySelectorAll('[data-field="amount"]').forEach((b) => {
+    const on = b.dataset.value === e.target.value.trim();
+    b.classList.toggle("selected", on); b.setAttribute("aria-checked", String(on));
   });
-}, { passive: true });
+  refreshObButton();
+});
 
-// ---------- PWA ----------
-if ("serviceWorker" in navigator && location.protocol !== "file:") {
-  navigator.serviceWorker.register("sw.js").catch(() => {});
+root.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && e.target.dataset?.input) { e.preventDefault(); actions["ob-next"](); }
+});
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.sheet) actions.close(); });
+
+// Nowy dzień po północy / po powrocie do aplikacji.
+function rollDay() {
+  const now = todayKey();
+  if (now !== S.today) {
+    if (S.selected === S.today) S.selected = now;
+    S.today = now;
+    if (screen()[0] === "home") render();
+  }
 }
+setInterval(rollDay, 60000);
+document.addEventListener("visibilitychange", rollDay);
