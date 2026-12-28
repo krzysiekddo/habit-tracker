@@ -1,4 +1,4 @@
-/* Smoke Free — te same chłodne, lekkie powierzchnie co Runs i Lock In; zieleń = dzień bez palenia. */
+/* 75 Hard — te same chłodne, lekkie powierzchnie co Runs i Lock In; zieleń = zrobione. */
 :root {
   color-scheme: light;
   --paper: #eef1f5;
@@ -1885,24 +1885,6 @@ textarea:focus {
 
 .stats .stat-value { overflow-wrap: anywhere; }
 
-.sos-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; width: 100%; }
-
-/* ---------- ochota na papierosa ---------- */
-
-.sos { gap: 16px; }
-.sos-lead { color: var(--muted); }
-.sos-timer {
-  text-align: center;
-  font-size: clamp(4rem, 20vw, 5.5rem);
-  line-height: 1;
-  font-stretch: 75%;
-  font-weight: 800;
-  font-variant-numeric: tabular-nums;
-  letter-spacing: -0.03em;
-}
-.sos-quote { margin: 0; font-weight: 700; font-stretch: 90%; font-size: 1.1rem; line-height: 1.3; }
-.sos-tips { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 6px; color: var(--muted); }
-
 /* ---------- kamienie milowe ---------- */
 
 .milestones .ms-row { align-items: flex-start; gap: 12px; }
@@ -1912,3 +1894,33 @@ textarea:focus {
 .ms-bar i { display: block; height: 100%; background: var(--accent); border-radius: inherit; }
 .ms-done .ms-bar i { background: var(--good); }
 .ms-done .list-title { color: var(--good); }
+
+/* ---------- lista dnia ---------- */
+
+.hero-note { margin-top: 8px; }
+.hero .ms-bar { margin-top: 0; }
+.hero.is-done .ms-bar i { background: var(--good); }
+.task + .task { border-top: 1px solid var(--soft); }
+.task-main { display: flex; align-items: center; gap: 14px; width: 100%; padding: 12px 0; text-align: left; }
+.task-text { display: flex; flex-direction: column; min-width: 0; }
+.task.on .list-title { color: var(--good); }
+.water { display: grid; grid-template-columns: 48px 1fr 1fr; gap: 8px; padding: 0 0 14px 54px; }
+.water button { display: grid; place-items: center; min-height: 44px; border-radius: 999px; background: var(--soft); font-weight: 600; }
+
+.notice { display: flex; flex-direction: column; gap: 10px; }
+.notice .actions .danger { flex: 1 1 auto; }
+.notice h2 { font-size: 1.2rem; }
+.notice.is-done { border-color: var(--good); background: var(--good-soft); }
+.notice.is-slip { border-color: color-mix(in srgb, var(--error) 50%, transparent); background: var(--error-soft); }
+
+/* ---------- siatka 75 dni ---------- */
+
+.grid75 { display: grid; grid-template-columns: repeat(10, 1fr); gap: 5px; }
+.grid75 .cell {
+  max-height: none; display: grid; place-items: center;
+  font-size: 0.75rem; font-weight: 700; font-stretch: 80%; font-variant-numeric: tabular-nums; color: var(--muted);
+}
+.grid75 .cell.future { box-shadow: inset 0 0 0 1.5px var(--soft); opacity: 1; }
+.grid75 .cell.done { color: var(--on-c); }
+.grid75 .cell.missed { color: var(--error); }
+.grid75 .cell.partial { color: var(--ink); }

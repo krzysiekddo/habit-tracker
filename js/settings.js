@@ -1,5 +1,5 @@
 // Wygląd na tym urządzeniu: motyw i kolor akcentu (localStorage) — tak samo jak w Runs i Lock In.
-const KEY = "smoke.settings";
+const KEY = "hard75.settings";
 
 export const ACCENTS = [
   { id: "graphite", name: "Grafit", light: "#1c2430", dark: "#e9edf2" },
@@ -16,7 +16,7 @@ export const THEMES = [
   { id: "dark", label: "Ciemny" },
 ];
 
-const DEFAULTS = { theme: "system", accent: "teal" };
+const DEFAULTS = { theme: "system", accent: "graphite" };
 
 export function loadSettings() {
   try {

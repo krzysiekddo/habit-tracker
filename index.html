@@ -7,30 +7,32 @@
     <meta name="theme-color" content="#151a21" media="(prefers-color-scheme: dark)" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-    <meta name="apple-mobile-web-app-title" content="Smoke Free" />
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231c2430'/%3E%3Ctext x='16' y='23' text-anchor='middle' font-family='Arial,Helvetica,sans-serif' font-weight='800' font-size='20' fill='%23fff'%3ES%3C/text%3E%3C/svg%3E" />
+    <meta name="apple-mobile-web-app-title" content="75 Hard" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231c2430'/%3E%3Ctext x='16' y='22.5' text-anchor='middle' font-family='Arial,Helvetica,sans-serif' font-weight='800' font-size='18' fill='%23fff'%3E75%3C/text%3E%3C/svg%3E" />
+    <link rel="apple-touch-icon" href="icons/icon-180.png" />
+    <link rel="manifest" href="manifest.webmanifest" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..800&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="css/styles.css?v=1" />
-    <title>Smoke Free</title>
+    <link rel="stylesheet" href="css/styles.css?v=75" />
+    <title>75 Hard</title>
     <script>
       // Motyw i akcent przed pierwszym rysowaniem, żeby nic nie mignęło.
       (function () {
         try {
-          var s = JSON.parse(localStorage.getItem("smoke.settings") || "{}");
+          var s = JSON.parse(localStorage.getItem("hard75.settings") || "{}");
           if (s.theme === "light" || s.theme === "dark") document.documentElement.dataset.theme = s.theme;
         } catch (e) {}
       })();
     </script>
   </head>
   <body>
-    <div id="root"><main class="center-screen"><p class="brand pulse">Smoke Free</p></main></div>
+    <div id="root"><main class="center-screen"><p class="brand pulse">75 Hard</p></main></div>
     <script>
       // iOS Safari ignoruje user-scalable=no przy szczypaniu i podwójnym stuknięciu: blokujemy tutaj.
       document.addEventListener("gesturestart", (e) => e.preventDefault());
       document.addEventListener("touchmove", (e) => { if (e.touches.length > 1) e.preventDefault(); }, { passive: false });
     </script>
-    <script type="module" src="js/app.js?v=1"></script>
+    <script type="module" src="js/app.js?v=75"></script>
   </body>
 </html>
